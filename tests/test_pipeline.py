@@ -1,4 +1,4 @@
-"""Unit tests for sheet2blogs (Sheet parsing, batch filtering, HTML formatting, and mocked pipeline)."""
+"""Unit tests for sheet2blogs (Sheet parsing, batch/page filtering, HTML formatting, minimal CLI)."""
 
 from __future__ import annotations
 
@@ -6,19 +6,23 @@ import json
 import re
 from pathlib import Path
 
-from sheet2blogs import pipeline
+from click.testing import CliRunner
+
+from sheet2blogs import cli, pipeline
 from sheet2blogs.drive_publisher import PublishedDoc
 from sheet2blogs.formatter import BlogDraft, apply_humanized_blocks, draft_to_plain_blocks, render_html
-from sheet2blogs.sheet_reader import extract_sheet_id, filter_batch_rows, parse_csv_rows
+from sheet2blogs.sheet_reader import extract_gid, extract_sheet_id, filter_batch_rows, parse_csv_rows
 
 
-def test_extract_sheet_id_from_url_and_bare_id() -> None:
-    url = "https://docs.google.com/spreadsheets/d/1PQkYpdeZdVIddxyCB733Ht-6zKn2KCn7IopqugBhyYc/edit?usp=drivesdk"
+def test_extract_sheet_id_and_gid() -> None:
+    url = "https://docs.google.com/spreadsheets/d/1PQkYpdeZdVIddxyCB733Ht-6zKn2KCn7IopqugBhyYc/edit#gid=123456"
     assert extract_sheet_id(url) == "1PQkYpdeZdVIddxyCB733Ht-6zKn2KCn7IopqugBhyYc"
+    assert extract_gid(url) == "123456"
     assert extract_sheet_id("1PQkYpdeZdVIddxyCB733Ht-6zKn2KCn7IopqugBhyYc") == "1PQkYpdeZdVIddxyCB733Ht-6zKn2KCn7IopqugBhyYc"
+    assert extract_gid("1PQkYpdeZdVIddxyCB733Ht-6zKn2KCn7IopqugBhyYc") is None
 
 
-def test_filter_batch_rows_forward_fills_merged_batch_cells() -> None:
+def test_filter_batch_rows_and_page_specs() -> None:
     csv_text = (
         "Batch,Topic,Subtopics,Keywords\n"
         'Batch 1,"Topic A","Sub 1","kw1"\n'
@@ -27,11 +31,10 @@ def test_filter_batch_rows_forward_fills_merged_batch_cells() -> None:
     )
     rows = parse_csv_rows(csv_text)
     batch2 = filter_batch_rows(rows, "2")
-    assert len(batch2) == 2
-    assert batch2[0].title == "Topic B1"
+    assert [t.title for t in batch2] == ["Topic B1", "Topic B2"]
     assert batch2[0].keywords == ["iron deficiency", "magnesium bisglycinate"]
-    assert batch2[1].title == "Topic B2"
-    assert batch2[1].keywords == ["chelated minerals", "zinc citrate"]
+    assert [t.title for t in filter_batch_rows(rows, "rows 2-3")] == ["Topic A", "Topic B1"]
+    assert len(filter_batch_rows(rows, "all")) == 3
 
 
 def test_render_html_rules_no_em_dash_and_no_span_in_headings_or_bold() -> None:
@@ -77,6 +80,38 @@ def test_apply_humanized_blocks_roundtrip() -> None:
     assert updated.faqs == [("Q1?", "Ans one. Humanized.")]
 
 
+def test_minimal_two_arg_cli_invocation(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        cli,
+        "run_pipeline",
+        lambda **kwargs: {
+            "sheet_id": "abc",
+            "sheet_title": "Orbe",
+            "batch": kwargs["batch"],
+            "drive_folder_id": "folder123",
+            "drive_folder_url": "https://drive.google.com/drive/folders/folder123",
+            "share_role": "writer",
+            "blogs": [
+                {
+                    "index": 1,
+                    "title": "Sample Topic",
+                    "ai_pct": 4.0,
+                    "plagiarism_pct": 1.0,
+                    "doc_url": "https://docs.google.com/document/d/doc123/edit",
+                }
+            ],
+        },
+    )
+    runner = CliRunner()
+    res = runner.invoke(
+        cli.main,
+        ["https://docs.google.com/spreadsheets/d/1PQkYpdeZdVIddxyCB733Ht-6zKn2KCn7IopqugBhyYc/edit", "Batch 2"],
+    )
+    assert res.exit_code == 0, res.output
+    assert "https://drive.google.com/drive/folders/folder123" in res.output
+    assert "Sample Topic" in res.output
+
+
 def test_pipeline_end_to_end_mocked(tmp_path: Path, monkeypatch) -> None:
     csv_text = (
         "Batch,Topic,Subtopics,Keywords\n"
@@ -84,7 +119,7 @@ def test_pipeline_end_to_end_mocked(tmp_path: Path, monkeypatch) -> None:
     )
     monkeypatch.setattr(
         "sheet2blogs.sheet_reader.fetch_sheet_title_and_csv",
-        lambda sid, cache_dir: ("Orbe Sheet", csv_text),
+        lambda sid, cache_dir, gid=None: ("Orbe Sheet", csv_text),
     )
     monkeypatch.setattr(
         pipeline,

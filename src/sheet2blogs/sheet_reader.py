@@ -1,9 +1,8 @@
-"""Read Google Sheet topic batches from a URL or ID via gdrive CLI, API, or public CSV."""
+"""Read Google Sheet topic batches or page slices from a URL or ID."""
 
 from __future__ import annotations
 
 import csv
-import io
 import json
 import re
 import shutil
@@ -11,7 +10,6 @@ import subprocess
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 
 @dataclass
@@ -27,6 +25,8 @@ class TopicSpec:
 
 
 _SHEET_ID_RE = re.compile(r"/spreadsheets/d/([a-zA-Z0-9_-]+)")
+_GID_RE = re.compile(r"[#&?]gid=(\d+)")
+_ROW_RANGE_RE = re.compile(r"^(?:rows?\s*)?(\d+)\s*[-:]\s*(\d+)$", re.IGNORECASE)
 
 
 def extract_sheet_id(sheet_url_or_id: str) -> str:
@@ -38,6 +38,12 @@ def extract_sheet_id(sheet_url_or_id: str) -> str:
     if re.fullmatch(r"[a-zA-Z0-9_-]{15,}", text):
         return text
     raise ValueError(f"Could not extract Google Sheet ID from: {sheet_url_or_id!r}")
+
+
+def extract_gid(sheet_url_or_id: str) -> str | None:
+    """Extract optional tab gid from a Google Sheets URL."""
+    m = _GID_RE.search(sheet_url_or_id.strip())
+    return m.group(1) if m else None
 
 
 def _normalize_batch_token(value: str) -> str:
@@ -77,10 +83,10 @@ def _pick_col(row: dict[str, str], candidates: tuple[str, ...]) -> str:
     return ""
 
 
-def fetch_sheet_title_and_csv(sheet_id: str, cache_dir: Path) -> tuple[str, str]:
-    """Fetch spreadsheet title and CSV text via gdrive CLI or public CSV export fallback."""
+def fetch_sheet_title_and_csv(sheet_id: str, cache_dir: Path, gid: str | None = None) -> tuple[str, str]:
+    """Fetch spreadsheet title and CSV text via public tab export or gdrive CLI."""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = cache_dir / f"{sheet_id}.csv"
+    csv_path = cache_dir / f"{sheet_id}_{gid or 'default'}.csv"
     title = f"Sheet {sheet_id[:8]}"
 
     if shutil.which("gdrive"):
@@ -94,15 +100,18 @@ def fetch_sheet_title_and_csv(sheet_id: str, cache_dir: Path) -> tuple[str, str]
                 title = json.loads(info_res.stdout).get("name") or title
             except json.JSONDecodeError:
                 pass
-        exp_res = subprocess.run(
-            ["gdrive", "readonly", "export", sheet_id, str(csv_path), "--format", "csv"],
-            capture_output=True,
-            text=True,
-        )
-        if exp_res.returncode == 0 and csv_path.exists():
-            return title, csv_path.read_text(encoding="utf-8", errors="replace")
+        if not gid:
+            exp_res = subprocess.run(
+                ["gdrive", "readonly", "export", sheet_id, str(csv_path), "--format", "csv"],
+                capture_output=True,
+                text=True,
+            )
+            if exp_res.returncode == 0 and csv_path.exists():
+                return title, csv_path.read_text(encoding="utf-8", errors="replace")
 
     export_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv"
+    if gid:
+        export_url += f"&gid={gid}"
     try:
         with urllib.request.urlopen(export_url, timeout=20) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
@@ -137,18 +146,30 @@ def parse_csv_rows(csv_text: str) -> list[dict[str, str]]:
     return records
 
 
-def filter_batch_rows(rows: list[dict[str, str]], batch: str) -> list[TopicSpec]:
-    """Filter parsed sheet rows to those matching the requested batch (handles merged/forward-filled batch cells)."""
-    target = _normalize_batch_token(batch)
+def filter_batch_rows(rows: list[dict[str, str]], page_spec: str) -> list[TopicSpec]:
+    """Filter rows by batch ('Batch 2', '2'), row range ('rows 2-7', '2-7'), or 'all'."""
+    spec_clean = page_spec.strip()
+    range_match = _ROW_RANGE_RE.fullmatch(spec_clean)
+    all_mode = spec_clean.lower() in {"all", "*"}
+    target = _normalize_batch_token(spec_clean)
     current_batch = ""
     matched: list[TopicSpec] = []
 
     for offset, row in enumerate(rows, start=2):
-        batch_val = _pick_col(row, ("batch", "batch no", "batch number"))
+        batch_val = _pick_col(row, ("batch", "batch no", "batch number", "page", "tab"))
         if batch_val:
             current_batch = batch_val
         effective_batch = batch_val or current_batch
-        if _normalize_batch_token(effective_batch) != target:
+
+        if all_mode:
+            include = True
+        elif range_match:
+            start_r, end_r = int(range_match.group(1)), int(range_match.group(2))
+            include = start_r <= offset <= end_r
+        else:
+            include = _normalize_batch_token(effective_batch) == target
+
+        if not include:
             continue
 
         title = _pick_col(row, ("topic", "blog topic", "title", "blog title", "headline"))
@@ -159,7 +180,7 @@ def filter_batch_rows(rows: list[dict[str, str]], batch: str) -> list[TopicSpec]
         matched.append(
             TopicSpec(
                 row_number=offset,
-                batch=effective_batch,
+                batch=effective_batch or spec_clean,
                 title=title,
                 subtopics=_split_list_field(subtopics_raw),
                 keywords=_split_list_field(keywords_raw),
@@ -169,10 +190,11 @@ def filter_batch_rows(rows: list[dict[str, str]], batch: str) -> list[TopicSpec]
     return matched
 
 
-def load_batch_topics(sheet_url_or_id: str, batch: str, cache_dir: Path) -> tuple[str, str, list[TopicSpec]]:
-    """High-level helper returning `(sheet_id, sheet_title, topics)` for the requested batch."""
+def load_batch_topics(sheet_url_or_id: str, page_spec: str, cache_dir: Path) -> tuple[str, str, list[TopicSpec]]:
+    """High-level helper returning `(sheet_id, sheet_title, topics)` for the requested page/batch."""
     sheet_id = extract_sheet_id(sheet_url_or_id)
-    sheet_title, csv_text = fetch_sheet_title_and_csv(sheet_id, cache_dir)
+    gid = extract_gid(sheet_url_or_id)
+    sheet_title, csv_text = fetch_sheet_title_and_csv(sheet_id, cache_dir, gid=gid)
     rows = parse_csv_rows(csv_text)
-    topics = filter_batch_rows(rows, batch)
+    topics = filter_batch_rows(rows, page_spec)
     return sheet_id, sheet_title, topics
